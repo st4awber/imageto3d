@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "models": [
+    {
+      "id": "depth-anything-v3",
+      "version": "v0.67.0",
+      "displayName": "Depth Anything V3",
+      "license": "Apache-2.0",
+      "licenseUrl": "https://huggingface.co/qualcomm/Depth-Anything-V3",
+      "sourceRepo": "qualcomm/Depth-Anything-V3",
+      "engine": "ORT",
+      "inputSize": 518,
+      "inputLayout": "NCHW",
+      "inputRange": "0..1",
+      "normalize": "none",
+      "outputKind": "DIRECT_DEPTH",
+      "totalBytes": 151541255,
+      "files": [
+        {
+          "name": "depth_anything_v3.onnx",
+          "url": "http://127.0.0.1:8792/depth_anything_v3.onnx",
+          "sha256": "5a32abaf13bd984b63e4bd4982e85e8e2f7fa67ac3012a864b18b59caaab1b9c",
+          "sizeBytes": 2113735,
+          "primary": true
+        },
+        {
+          "name": "depth_anything_v3.data",
+          "url": "http://127.0.0.1:8792/depth_anything_v3.data",
+          "sha256": "793530eaa5a8e36f09ed4ce3e3f4c347cf29feb5a51a9521fa4328ce8026ab02",
+          "sizeBytes": 149427520
+        }
+      ]
+    }
+  ]
+}

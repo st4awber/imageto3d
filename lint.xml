@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!--
+      误报说明：lint 建议把 mipmap-anydpi-v26 合并进 mipmap-anydpi（因 minSdk=26）。
+      实测 aapt2 无法从无密度/无版本限定符的 mipmap-anydpi 解析应用图标，
+      会导致 resource linking failed: mipmap/ic_launcher not found。
+      故保留 anydpi-v26 并抑制该检查。
+    -->
+    <issue id="ObsoleteSdkInt">
+        <ignore path="src/main/res/mipmap-anydpi-v26" />
+    </issue>
+
+    <!-- ChromeOS x86_64 支持与"仅 arm64-v8a"的产品约束冲突，属预期 -->
+    <issue id="ChromeOsAbiSupport" severity="ignore" />
+</lint>

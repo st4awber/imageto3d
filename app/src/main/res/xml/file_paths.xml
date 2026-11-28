@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- CameraX 拍照临时输出 -->
+    <external-files-path name="camera" path="camera/" />
+    <!-- Photo Picker 导入的图片副本（app 私有） -->
+    <files-path name="picked" path="picked/" />
+    <cache-path name="cache" path="." />
+</paths>

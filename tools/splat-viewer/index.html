@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>3DGS 查看器 — SHARP 输出</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0b0d10;
+    font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#e6edf3}
+  #cv{display:block;width:100%;height:100%;cursor:grab}
+  #cv:active{cursor:grabbing}
+  #hud{position:fixed;left:16px;top:16px;font-size:13px;line-height:1.8;
+    background:rgba(13,17,23,.86);border:1px solid #21262d;border-radius:8px;
+    padding:10px 14px;pointer-events:none;backdrop-filter:blur(6px);min-width:200px}
+  #hud b{color:#58a6ff;font-weight:600}
+  #hud .k{color:#8b949e;display:inline-block;width:56px}
+  #drop{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    flex-direction:column;gap:16px;background:#0b0d10;z-index:10}
+  #drop.hide{display:none}
+  #drop h1{font-size:22px;font-weight:600}
+  #drop p{font-size:14px;color:#8b949e;max-width:560px;text-align:center;line-height:1.9}
+  #drop .btn{margin-top:6px;padding:11px 26px;font-size:14px;border-radius:8px;
+    background:#238636;color:#fff;border:none;cursor:pointer;font-weight:500}
+  #drop .btn:hover{background:#2ea043}
+  #drop .files{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:4px}
+  #drop .files button{padding:9px 18px;font-size:13px;border-radius:7px;cursor:pointer;
+    background:#21262d;color:#e6edf3;border:1px solid #30363d}
+  #drop .files button:hover{background:#30363d;border-color:#58a6ff}
+  #err{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:20;
+    display:none;max-width:640px;padding:22px 26px;background:#1c1214;
+    border:1px solid #6e2934;border-radius:10px;font-size:13px;line-height:1.9}
+  #err h2{color:#f85149;font-size:15px;margin-bottom:10px}
+  #err code{color:#d29922;font-family:ui-monospace,Consolas,monospace;font-size:12px;
+    display:block;margin-top:10px;padding:10px;background:#0d1117;border-radius:6px;
+    white-space:pre-wrap;word-break:break-all}
+  #bar{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);
+    display:flex;gap:10px;background:rgba(13,17,23,.86);padding:8px;
+    border-radius:10px;border:1px solid #21262d;backdrop-filter:blur(6px)}
+  #bar button{padding:8px 16px;font-size:13px;border-radius:6px;cursor:pointer;
+    background:#21262d;color:#e6edf3;border:1px solid #30363d}
+  #bar button:hover{background:#30363d}
+  #bar button.on{border-color:#58a6ff;color:#58a6ff}
+  #load{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:15;
+    display:none;font-size:14px;color:#58a6ff}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="hud">
+  <div><b id="fname">未加载</b></div>
+  <div><span class="k">高斯</span><span id="scount">—</span></div>
+  <div><span class="k">FPS</span><span id="fps">—</span></div>
+  <div><span class="k">不透明</span><span id="opac">—</span></div>
+</div>
+
+<div id="drop">
+  <h1>3DGS 查看器</h1>
+  <p>把 .ply 文件拖到这里，或直接点下面的模型。<br>
+     需要标准 3D Gaussian Splatting 格式（14 个浮点属性）。</p>
+  <div class="files">
+    <button data-f="models/sharp_clean_36k.ply">36k 高斯 · 2 MB</button>
+    <button data-f="models/sharp_clean_149k.ply">149k 高斯 · 7.9 MB</button>
+    <button data-f="models/sharp_clean.ply">590k 高斯 · 31 MB</button>
+  </div>
+  <input type="file" id="file" accept=".ply" style="display:none">
+  <button class="btn" onclick="document.getElementById('file').click()">选择本地文件</button>
+</div>
+
+<div id="err"><h2>加载失败</h2><div id="errmsg"></div></div>
+<div id="load">正在解析…</div>
+
+<div id="bar">
+  <button onclick="resetView()">复位视角</button>
+  <button id="bClamp" onclick="toggleClamp()">透明度压缩</button>
+  <button id="bSort" class="on" onclick="toggleSort()">深度排序</button>
+</div>
+
+<script src="splat_core.js"></script>
+<script>
+(function(){
+'use strict';
+const core = window.SplatCore, SH_C0 = core.SH_C0;
+const quatToMat = core.quatToMat;
+const cv = document.getElementById('cv');
+const gl = cv.getContext('webgl2', {antialias:false, alpha:false, powerPreference:'high-performance'});
+if(!gl){ showErr('WebGL2 不可用','请用较新的 Chrome / Edge。'); return; }
+
+// GPU 能力
+const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic');
+const maxSamples = gl.getParameter(gl.MAX_SAMPLES);
+
+let gauss=null, count=0, bbox=null;
+let useClamp=false, useSort=true;   // opacity 已在数据里，默认不再压缩
+let alphaScale=1.0;
+let prog=null, vao=null, vbo=null;
+const FP=12;        // corner(2) center(2) a1(2) a2(2) color(4)
+
+// ---------- GPU 着色器：投影在 VS 里做 ----------
+const VSRC=`#version 300 es
+precision highp float;
+layout(location=0) in vec2 aCorner;   // 单位四边形角
+layout(location=1) in vec2 aCenter;   // 屏幕中心
+layout(location=2) in vec2 aA1;       // 椭圆主轴（屏幕像素）
+layout(location=3) in vec2 aA2;       // 椭圆副轴
+layout(location=4) in vec4 aColor;
+
+uniform vec2 uHalf;
+
+out vec4 vC;
+out vec2 vL;
+
+void main(){
+  vec2 p = aCenter + aCorner.x*aA1 + aCorner.y*aA2;
+  vec2 ndc = (p / (uHalf*2.0)) * 2.0 - 1.0;
+  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+  vC = aColor;
+  vL = aCorner;
+}`;
+
+const FSRC=`#version 300 es
+precision highp float;
+in vec4 vC; in vec2 vL; out vec4 o;
+void main(){
+  float r2=dot(vL,vL);
+  if(r2>1.0) discard;
+  // 与 3.5σ 边界匹配：在 r2=1（边界）处衰减到 ~0.2，避免硬边
+  float a=exp(-1.6*r2)*vC.a;
+  if(a<0.003) discard;
+  o=vec4(vC.rgb*a, a);
+}`;
+
+function buildProg(){
+  function sh(t,s){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);
+    if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(x));return x;}
+  const pr=gl.createProgram();
+  gl.attachShader(pr,sh(gl.VERTEX_SHADER,VSRC));
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FSRC));
+  gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(pr));
+  return pr;
+}
+prog = buildProg();
+gl.useProgram(prog);
+
+const U = { half: gl.getUniformLocation(prog,'uHalf') };
+
+const QUAD=[-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1];
+
+// 上传缓存：不排序时用固定顺序
+let gpuPos=null, gpuCol=null;   // Float32Array(count*3) / (count*4)
+let gpuCov=null;                // Float32Array(count*6) 世界空间协方差
+
+// 排序后的索引与深度
+let order=null, depthArr=null;
+let sortDirty=true;
+let lastCamYaw=1e9, lastCamPitch=1e9;
+
+const cam={yaw:0,pitch:0,panX:0,panY:0,focalPx:0,imgW:3072,imgH:4096};
+function resetView(){ cam.yaw=0; cam.pitch=0; cam.panX=0; cam.panY=0; }
+
+// ---------- 建立 GPU 缓冲 ----------
+function uploadStatic(){
+  gpuPos=new Float32Array(count*3);
+  gpuCol=new Float32Array(count*4);
+  const a=1.0;
+  for(let i=0;i<count;i++){
+    const b=i*14;
+    gpuPos[i*3  ]=gauss[b];
+    gpuPos[i*3+1]=gauss[b+1];
+    gpuPos[i*3+2]=gauss[b+2];
+    gpuCol[i*4  ]=Math.max(0,Math.min(1,0.5+SH_C0*gauss[b+3]));
+    gpuCol[i*4+1]=Math.max(0,Math.min(1,0.5+SH_C0*gauss[b+4]));
+    gpuCol[i*4+2]=Math.max(0,Math.min(1,0.5+SH_C0*gauss[b+5]));
+    gpuCol[i*4+3]=1/(1+Math.exp(-gauss[b+6]));
+  }
+  order=new Uint32Array(count);
+  depthArr=new Float32Array(count);
+  for(let i=0;i<count;i++) order[i]=i;
+
+  // 预计算世界空间协方差（6 项对称矩阵），与相机无关，只需算一次。
+  // 这是最大的性能优化：原本每帧对每个高斯做一次 M*diag(s²)*Mᵀ。
+  gpuCov=new Float32Array(count*6);
+  for(let i=0;i<count;i++){
+    const b=i*14;
+    const ex0=Math.exp(gauss[b+7]), ex1=Math.exp(gauss[b+8]), ex2=Math.exp(gauss[b+9]);
+    const M=quatToMat(gauss[b+10],gauss[b+11],gauss[b+12],gauss[b+13]);
+    const A0=M[0]*ex0,A1=M[1]*ex1,A2=M[2]*ex2;
+    const B0=M[3]*ex0,B1=M[4]*ex1,B2=M[5]*ex2;
+    const C0=M[6]*ex0,C1=M[7]*ex1,C2=M[8]*ex2;
+    const c=i*6;
+    gpuCov[c  ]=A0*A0+A1*A1+A2*A2;
+    gpuCov[c+1]=A0*B0+A1*B1+A2*B2;
+    gpuCov[c+2]=A0*C0+A1*C1+A2*C2;
+    gpuCov[c+3]=B0*B0+B1*B1+B2*B2;
+    gpuCov[c+4]=B0*C0+B1*C1+B2*C2;
+    gpuCov[c+5]=C0*C0+C1*C1+C2*C2;
+  }
+}
+
+// 按目标上限抽稀：屏幕分辨率有限，超过 ~120k 高斯收益极低
+function decimate(maxN){
+  if(count<=maxN) return count;
+  const step=count/maxN;
+  const keep=new Uint32Array(maxN);
+  for(let i=0;i<maxN;i++) keep[i]=Math.min(count-1, Math.floor(i*step));
+  order=keep;
+  useSort=false;
+  document.getElementById('bSort').classList.remove('on');
+  return maxN;
+}
+
+// ---------- 只在相机变化时排序 ----------
+function sortIfNeeded(){
+  if(!useSort) return;
+  if(Math.abs(cam.yaw-lastCamYaw)<1e-4 && Math.abs(cam.pitch-lastCamPitch)<1e-4) return;
+  lastCamYaw=cam.yaw; lastCamPitch=cam.pitch;
+
+  const cy=Math.cos(cam.yaw), sy=Math.sin(cam.yaw);
+  const cp=Math.cos(cam.pitch), sp=Math.sin(cam.pitch);
+  for(let i=0;i<count;i++){
+    const b=i*3;
+    const px=gpuPos[b], py=gpuPos[b+1], pz=gpuPos[b+2];
+    const z1=sy*px+cy*pz;
+    depthArr[i]=sp*py+cp*z1;
+  }
+  const idx=new Array(count);
+  for(let i=0;i<count;i++) idx[i]=i;
+  idx.sort((a,b)=>depthArr[b]-depthArr[a]);
+  for(let i=0;i<count;i++) order[i]=idx[i];
+  sortDirty=true;
+}
+
+// ---------- 渲染 ----------
+let frames=0, fpsT=0, now=0, visibleCount=0;
+
+function doRender(){
+  const w=cv.width,h=cv.height;
+  gl.viewport(0,0,w,h);
+  gl.clearColor(0.043,0.051,0.063,1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if(!gauss||!prog) return;
+
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.disable(gl.DEPTH_TEST);
+
+  // 按"能完整装下原图"的方向缩放。
+  // 原图 3072x4096 是竖屏，视口常是横屏 —— 只按高度算会让画面缩成中间一条。
+  const scFit = Math.min(w/cam.imgW, h/cam.imgH);
+  const focal = cam.focalPx * scFit;
+  const halfW=w/2, halfH=h/2;
+
+  const cyv=Math.cos(cam.yaw), syv=Math.sin(cam.yaw);
+  const cpv=Math.cos(cam.pitch), spv=Math.sin(cam.pitch);
+  // R = Rx(pitch) * Ry(yaw) 的 3x3
+  const r0=cyv,        r1=0,    r2=-syv;
+  const r3=syv*spv,    r4=cpv,  r5=cyv*spv;
+  const r6=syv*cpv,    r7=-spv, r8=cyv*cpv;
+
+  // 每帧重建顶点缓冲（位置已在 GPU，但排序索引在 CPU）
+  const need=count*6*FP;
+  if(!vbo) vbo=gl.createBuffer();
+  if(!vao) vao=gl.createVertexArray();
+
+  let arr=renderBuf;
+  if(arr.length<need) { arr=renderBuf=new Float32Array(need); }
+
+  const aScale = useClamp ? alphaScale : 1.0;
+  let o=0, vis=0;
+  const ord=order;
+  const g=gauss;
+
+  for(let k=0;k<count;k++){
+    const i=useSort?ord[k]:k;
+    const b=i*14, b3=i*3, b4=i*4;
+
+    const px=g[b], py=g[b+1], pz=g[b+2];
+
+    // 世界 → 相机
+    const x1=cyv*px - syv*pz;
+    const z1=syv*px + cyv*pz;
+    const y1=cpv*py - spv*z1;
+    const z2=spv*py + cpv*z1;
+    if(z2<0.08) continue;
+
+    const invZ=1/z2;
+    const sx=halfW + focal*(x1+cam.panX)*invZ;
+    const sy2=halfH + focal*(y1+cam.panY)*invZ;
+    if(sx<-300||sx>w+300||sy2<-300||sy2>h+300) continue;
+
+    // 协方差已在加载时算好（世界空间），这里只做 R*S*Rᵀ 旋转到相机空间。
+    // R 的行向量：
+    //   r0 = ( cy,  0,  -sy)
+    //   r1 = ( sy*sp, cp, cy*sp)
+    //   r2 = ( sy*cp,-sp, cy*cp)
+    const c6=i*6;
+    const S00=gpuCov[c6], S01=gpuCov[c6+1], S02=gpuCov[c6+2];
+    const S11=gpuCov[c6+3], S12=gpuCov[c6+4], S22=gpuCov[c6+5];
+
+    // t_k = R 的第 k 行
+    const t0x=cyv,        t0y=0,    t0z=-syv;
+    const t1x=syv*spv,    t1y=cpv,  t1z=cyv*spv;
+    const t2x=syv*cpv,    t2y=-spv, t2z=cyv*cpv;
+
+    // S·t_kᵀ
+    const u0x=S00*t0x+S01*t0y+S02*t0z, u0y=S01*t0x+S11*t0y+S12*t0z, u0z=S02*t0x+S12*t0y+S22*t0z;
+    const u1x=S00*t1x+S01*t1y+S02*t1z, u1y=S01*t1x+S11*t1y+S12*t1z, u1z=S02*t1x+S12*t1y+S22*t1z;
+    const u2x=S00*t2x+S01*t2y+S02*t2z, u2y=S01*t2x+S11*t2y+S12*t2z, u2z=S02*t2x+S12*t2y+S22*t2z;
+
+    // R·(S·Rᵀ)
+    const C00=t0x*u0x+t0y*u0y+t0z*u0z;
+    const C01=t0x*u1x+t0y*u1y+t0z*u1z;
+    const C02=t0x*u2x+t0y*u2y+t0z*u2z;
+    const C11=t1x*u1x+t1y*u1y+t1z*u1z;
+    const C12=t1x*u2x+t1y*u2y+t1z*u2z;
+    const C22=t2x*u2x+t2y*u2y+t2z*u2z;
+
+    const fz=focal*invZ;
+    const J02=-fz*x1*invZ, J12=-fz*y1*invZ;
+    const T00=fz*C00+J02*C02, T01=fz*C01+J02*C12, T02=fz*C02+J02*C22;
+    const T11=fz*C11+J12*C12, T12=fz*C12+J12*C22;
+    let c00=T00*fz+T01*J02, c01=T01*fz+T02*J12, c11=T11*fz+T12*J12;
+    c00+=0.3; c11+=0.3;
+
+    const mid=0.5*(c00+c11), dif=0.5*(c00-c11);
+    const rad=Math.sqrt(dif*dif+c01*c01);
+    const l1=Math.max(0.02,mid+rad), l2=Math.max(0.02,mid-rad);
+    const th=0.5*Math.atan2(2*c01,c00-c11);
+    const ct=Math.cos(th), st=Math.sin(th);
+    // 3.5σ 覆盖 ≈ 99.95% 能量，配合下方最小半径避免空洞和噪点
+    let r1=Math.sqrt(l1)*3.5, r2v=Math.sqrt(l2)*3.5;
+    // 最小 1.2px：小于这个尺寸的高斯在屏幕上会变成孤立噪点
+    if(r1<1.2) r1=1.2;
+    if(r2v<1.2) r2v=1.2;
+
+    const cr=gpuCol[b4], cg2=gpuCol[b4+1], cb=gpuCol[b4+2];
+    const ca=gpuCol[b4+3]*aScale;
+
+    const A1x=ct*r1, A1y=st*r1, A2x=-st*r2v, A2y=ct*r2v;
+
+    for(let q=0;q<6;q++){
+      arr[o++]=QUAD[q*2]; arr[o++]=QUAD[q*2+1];
+      arr[o++]=sx; arr[o++]=sy2;
+      arr[o++]=A1x; arr[o++]=A1y;
+      arr[o++]=A2x; arr[o++]=A2y;
+      arr[o++]=cr; arr[o++]=cg2; arr[o++]=cb; arr[o++]=ca;
+    }
+    vis++;
+  }
+  visibleCount=vis;
+
+  gl.useProgram(prog);
+  gl.uniform2f(U.half,halfW,halfH);
+
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
+  gl.bufferData(gl.ARRAY_BUFFER,arr.subarray(0,o),gl.DYNAMIC_DRAW);
+  const S=FP*4;
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,S,0);
+  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,2,gl.FLOAT,false,S,8);
+  gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,S,16);
+  gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,2,gl.FLOAT,false,S,24);
+  gl.enableVertexAttribArray(4);gl.vertexAttribPointer(4,4,gl.FLOAT,false,S,32);
+  gl.drawArrays(gl.TRIANGLES,0,o/FP);
+  gl.bindVertexArray(null);
+}
+let renderBuf=new Float32Array(0);
+
+// ---------- 主循环 ----------
+function tick(t){
+  requestAnimationFrame(tick);
+  now=t;
+  sortIfNeeded();
+  doRender();
+  frames++;
+  if(now-fpsT>500){
+    document.getElementById('fps').textContent=
+      Math.round(frames*1000/(now-fpsT))+'  ('+visibleCount.toLocaleString()+' 可见)';
+    frames=0; fpsT=now;
+  }
+}
+
+// ---------- 交互 ----------
+let drag=false, pan=false, lx=0, ly=0;
+cv.addEventListener('mousedown',e=>{drag=true;pan=(e.button===2);lx=e.clientX;ly=e.clientY;e.preventDefault();});
+window.addEventListener('mouseup',()=>{drag=false;pan=false;});
+window.addEventListener('mousemove',e=>{
+  if(!drag)return;
+  const dx=e.clientX-lx, dy=e.clientY-ly; lx=e.clientX; ly=e.clientY;
+  if(pan){ cam.panX-=dx*0.05; cam.panY-=dy*0.05; }
+  else{
+    cam.yaw+=dx*0.006;
+    cam.pitch+=dy*0.006;
+    const lim=Math.PI/2-0.02;
+    cam.pitch=Math.max(-lim,Math.min(lim,cam.pitch));
+  }
+});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('wheel',e=>{
+  cam.focalPx*=Math.exp(-e.deltaY*0.0012);
+  cam.focalPx=Math.max(200,Math.min(20000,cam.focalPx));
+  e.preventDefault();
+},{passive:false});
+
+function toggleClamp(){
+  useClamp=!useClamp;
+  document.getElementById('bClamp').classList.toggle('on',useClamp);
+}
+function toggleSort(){
+  useSort=!useSort;
+  document.getElementById('bSort').classList.toggle('on',useSort);
+  lastCamYaw=1e9;
+}
+window.resetView=resetView; window.toggleClamp=toggleClamp; window.toggleSort=toggleSort;
+
+function showErr(t,m){
+  document.getElementById('err').style.display='block';
+  document.getElementById('err').querySelector('h2').textContent=t;
+  document.getElementById('errmsg').innerHTML='<code>'+String(m).replace(/</g,'&lt;')+'</code>';
+}
+
+async function loadFile(file){
+  document.getElementById('err').style.display='none';
+  document.getElementById('load').style.display='block';
+  document.getElementById('load').textContent='正在解析 '+file.name+' …';
+  await new Promise(r=>setTimeout(r,30));
+  try{
+    const bufA=await file.arrayBuffer();
+    const t0=performance.now();
+    const r=core.parsePly(bufA);
+    const t1=performance.now();
+    gauss=r.data; count=r.count;
+    bbox=core.bounds(gauss,count);
+
+    uploadStatic();
+    lastCamYaw=1e9;
+
+    cam.focalPx=2840.0649;
+    cam.imgW=3072; cam.imgH=4096;
+    resetView();
+
+    document.getElementById('fname').textContent=file.name;
+    document.getElementById('scount').textContent=count.toLocaleString();
+    document.getElementById('opac').textContent=alphaScale.toFixed(2);
+    document.getElementById('drop').classList.add('hide');
+    document.getElementById('load').style.display='none';
+  }catch(e){
+    document.getElementById('load').style.display='none';
+    showErr('无法加载这个文件',e.message);
+    console.error(e);
+  }
+}
+
+document.getElementById('file').addEventListener('change',e=>{
+  if(e.target.files[0])loadFile(e.target.files[0]);
+});
+document.querySelectorAll('#drop .files button').forEach(b=>{
+  b.addEventListener('click',async()=>{
+    const url=b.dataset.f, name=url.split('/').pop();
+    document.getElementById('load').style.display='block';
+    document.getElementById('load').textContent='正在下载 '+name+' …';
+    try{
+      const resp=await fetch(url);
+      const ab=await resp.arrayBuffer();
+      await loadFile(new File([ab],name));
+    }catch(e){ showErr('下载失败',e.message); }
+  });
+});
+
+['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{e.preventDefault();e.stopPropagation();}));
+document.addEventListener('drop',e=>{
+  e.preventDefault();e.stopPropagation();
+  if(e.dataTransfer.files[0])loadFile(e.dataTransfer.files[0]);
+});
+
+function resize(){ cv.width=cv.clientWidth*devicePixelRatio; cv.height=cv.clientHeight*devicePixelRatio; }
+window.addEventListener('resize',resize);
+resize();
+requestAnimationFrame(tick);
+
+// ?bench 基准测试：自动旋转 60 帧，报告平均帧时间
+if(new URLSearchParams(location.search).has('bench')){
+  let n=0, t0=0, frames2=[];
+  const orig=doRender;
+  window.__bench=function(){ return frames2; };
+  const benchTick=function(t){
+    requestAnimationFrame(benchTick);
+    if(!gauss) { return; }
+    if(n===0) t0=t;
+    n++;
+    cam.yaw = n*0.01;
+    sortIfNeeded();
+    doRender();
+    frames2.push(t);
+    if(n>=25){
+      const d=[]; for(let i=1;i<frames2.length;i++) d.push(frames2[i]-frames2[i-1]);
+      d.sort((a,b)=>a-b);
+      const avg=d.reduce((a,b)=>a+b,0)/d.length;
+      const med=d[Math.floor(d.length/2)];
+      const p95=d[Math.floor(d.length*0.95)];
+      const el=document.getElementById('load');
+      el.style.display='block'; el.style.color='#3fb950';
+      el.textContent='BENCH count='+count+' avg='+avg.toFixed(1)+'ms => '+Math.round(1000/avg)+' FPS';
+      document.getElementById('fps').textContent=Math.round(1000/avg)+' fps (bench)';
+    }
+  };
+  requestAnimationFrame(benchTick);
+}
+
+const auto=new URLSearchParams(location.search).get('auto');
+if(auto){
+  document.getElementById('load').style.display='block';
+  document.getElementById('load').textContent='正在加载 '+auto+' …';
+  fetch(auto).then(r=>r.arrayBuffer())
+    .then(ab=>loadFile(new File([ab],auto.split('/').pop())))
+    .catch(e=>showErr('自动加载失败',e.message));
+}
+})();
+</script>
+</body>
+</html>
